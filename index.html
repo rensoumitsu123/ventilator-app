@@ -1466,7 +1466,17 @@ input:checked + .toggle-slider:before { transform: translateX(20px); }
 </div>
 
 <script>
-const ADMIN = { id: 'admin', password: 'icu2026' };
+const ADMIN = { id: 'admin' }; // ★管理者パスワードはサーバ側(STATのapp_secrets)で照合する。コードには書かない
+// ★端末(localStorage)に残っている平文パスワードを削除（旧バージョンの保存分）
+try {
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith('staff_')) {
+      const d = JSON.parse(localStorage.getItem(k) || '{}');
+      if (d && d.password !== undefined) { delete d.password; localStorage.setItem(k, JSON.stringify(d)); }
+    }
+  }
+} catch(e) {}
 
 // ★クイズ正解率が何%以上で、チェックリストの「知識習得」セルを自動充足させるか。
 //   会議で80%に変える可能性あり → この1か所を 80 に書き換えるだけでOK。
@@ -1513,6 +1523,23 @@ async function sbGetLevelRecords(staffId) {
     : `${SUPABASE_URL}/rest/v1/level_records?select=*&order=confirmed_at.desc&limit=500`;
   const res = await fetch(url, { headers: sbHeaders });
   return await res.json();
+}
+
+// ★VENT参加者のIDセットを取得（VENT側にレベル記録・閲覧ログ・クイズ結果がある人＝VENTにログイン/登録した人）
+// level_recordsが取得できない場合はnullを返す（その場合は絞り込まない）
+async function sbGetVentParticipantIds() {
+  try {
+    const [lv, vl, qr] = await Promise.all(['level_records', 'view_logs', 'quiz_results'].map(t =>
+      fetch(`${SUPABASE_URL}/rest/v1/${t}?select=staff_id`, { headers: sbHeaders }).then(r => r.json()).catch(() => null)
+    ));
+    if (!Array.isArray(lv)) return null;
+    const ids = new Set();
+    [lv, vl, qr].forEach(arr => { if (Array.isArray(arr)) arr.forEach(r => { if (r.staff_id) ids.add(String(r.staff_id)); }); });
+    return ids;
+  } catch(e) {
+    console.warn('VENT参加者取得エラー:', e);
+    return null;
+  }
 }
 
 async function sbInsertLevelRecord(staffId, level, type, note) {
@@ -1611,7 +1638,7 @@ async function renderMyPage() {
 
   // level_recordsがなければ自動みなし計算
   if (currentLevel === null) {
-    currentLevel = calcMinashiLevel(staffInfo.role || staffInfo.icu_exp, staffInfo.icu_exp || staffInfo.icuExp);
+    currentLevel = calcMinashiLevel(staffInfo.role, staffInfo.icu_exp || staffInfo.icuExp);
     isMinashiPending = true;
     // みなしレコードを自動登録（まだなければ）
     try { await sbInsertLevelRecord(uid, currentLevel, 'minashi', '自動みなし判定'); } catch(e) {}
@@ -2731,8 +2758,6 @@ async function sbStatRpc(fn, params) {
   });
   return await res.json();
 }
-// ★管理RPCがサーバ側で照合する固定キー（STATと共通。管理者ログインPW(icu2026)とは別物）
-const STAT_ADMIN_RPC_KEY = 'admin123';
 
 async function sbUploadFile(file, path) {
   const res = await fetch(`${SUPABASE_URL}/storage/v1/object/materials/${path}`, {
@@ -2820,7 +2845,7 @@ async function loadFromSupabase() {
     let staffRegistry = [];
     if (appState.currentUser?.isAdmin) {
       try {
-        const r = await sbStatRpc('admin_list_staff', { p_admin_pw: appState.currentUser.adminPw || STAT_ADMIN_RPC_KEY });
+        const r = await sbStatRpc('admin_list_staff', { p_admin_pw: appState.currentUser.adminPw });
         if (r && r.ok && Array.isArray(r.staff)) {
           staffRegistry = r.staff;
         } else {
@@ -2830,6 +2855,10 @@ async function loadFromSupabase() {
           if (Array.isArray(sd)) staffRegistry = sd;
         }
       } catch(e) { console.error('[staff_registry]エラー:', e); }
+      // ★VENTにログイン/登録した人だけに絞り込む
+      const ventIds = await sbGetVentParticipantIds();
+      appState.ventParticipantIds = ventIds;
+      if (ventIds) staffRegistry = staffRegistry.filter(s => ventIds.has(String(s.id)));
     }
 
     const [materials, quizzes, viewLogs, quizResults] = await Promise.all([
@@ -3134,6 +3163,13 @@ async function staffLoginWithId() {
       headers: { ...statHeaders, 'Content-Type': 'application/json', 'Prefer': 'return=minimal' },
       body: JSON.stringify({ last_login_at: new Date().toISOString() })
     }).catch(e => console.warn('last_login_at update:', e));
+    // ★VENT参加登録：VENT側にレベル記録がなければみなしレコードを作成（初回ログイン＝VENT参加）
+    try {
+      const recs = await sbGetLevelRecords(appState.currentUser.id);
+      if (Array.isArray(recs) && recs.length === 0) {
+        await sbInsertLevelRecord(appState.currentUser.id, calcMinashiLevel(appState.currentUser.role, appState.currentUser.icuExp), 'minashi', '自動みなし判定');
+      }
+    } catch(e) { console.warn('VENT参加登録エラー:', e); }
     startApp();
 
   } catch(e) {
@@ -3254,7 +3290,7 @@ async function staffRegister() {
     } catch(e) { console.warn('Supabase登録失敗:', e); err.style.display = 'block'; err.textContent = '登録に失敗しました'; return; }
   }
 
-  localStorage.setItem(`staff_${id}`, JSON.stringify({ password: pw, role, name, department: dept, nurseExp, icuExp }));
+  localStorage.setItem(`staff_${id}`, JSON.stringify({ role, name, department: dept, nurseExp, icuExp })); // ★パスワードは端末に保存しない
   appState.currentUser = { id, role, name, department: dept, nurseExp, icuExp, isAdmin: false };
   document.getElementById('navId').textContent = `${name}（${id}）`;
 
@@ -3301,11 +3337,6 @@ async function changePassword() {
       await sbUpdateStaffPassword(id, newPw);
     }
 
-    // localStorageも更新（フォールバック用）
-    const local = JSON.parse(localStorage.getItem(`staff_${id}`) || '{}');
-    local.password = newPw;
-    localStorage.setItem(`staff_${id}`, JSON.stringify(local));
-
     alert('パスワードを変更しました！');
     setLoginMode('staff');
     setStaffMode('login');
@@ -3316,11 +3347,16 @@ async function changePassword() {
   }
 }
 
-function adminLogin() {
+async function adminLogin() {
   const id = document.getElementById('adminId').value.trim();
   const pw = document.getElementById('adminPw').value;
-  if (id === ADMIN.id && pw === ADMIN.password) {
-    appState.currentUser = { id: '管理者', isAdmin: true, adminPw: STAT_ADMIN_RPC_KEY };
+  // ★パスワードはサーバ側(admin_list_staff)で照合する
+  let ok = false;
+  if (id === ADMIN.id && pw) {
+    try { const r = await sbStatRpc('admin_list_staff', { p_admin_pw: pw }); ok = !!(r && r.ok); } catch(e) { console.warn('admin login rpc:', e); }
+  }
+  if (ok) {
+    appState.currentUser = { id: '管理者', isAdmin: true, adminPw: pw };
     document.getElementById('navId').textContent = '管理者';
     document.querySelectorAll('.admin-only').forEach(el => el.style.display = '');
     startApp();
@@ -4744,7 +4780,7 @@ async function refreshStaffList() {
     // ① 管理RPCで取得（パスワードは返らない）
     let staffArr = null;
     try {
-      const r = await sbStatRpc('admin_list_staff', { p_admin_pw: appState.currentUser?.adminPw || STAT_ADMIN_RPC_KEY });
+      const r = await sbStatRpc('admin_list_staff', { p_admin_pw: appState.currentUser?.adminPw });
       if (r && r.ok && Array.isArray(r.staff)) staffArr = r.staff;
     } catch(e) { console.warn('admin_list_staff rpc:', e); }
 
@@ -4753,6 +4789,11 @@ async function refreshStaffList() {
       const res = await fetch(STAT_SUPABASE_URL + '/rest/v1/staff_registry?select=*&limit=500&order=id.asc', { headers: { ...statHeaders } });
       if (res.ok) { const fd = await res.json(); if (Array.isArray(fd)) staffArr = fd; }
     }
+
+    // ★VENTにログイン/登録した人だけに絞り込む
+    const ventIds = await sbGetVentParticipantIds();
+    appState.ventParticipantIds = ventIds;
+    if (Array.isArray(staffArr) && ventIds) staffArr = staffArr.filter(s => ventIds.has(String(s.id)));
 
     if (Array.isArray(staffArr)) {
       appState.supabaseStaffList = staffArr;
@@ -4784,7 +4825,10 @@ async function refreshStaffList() {
     lastLoginAt: s.last_login_at || '',
     registeredAt: s.registered_at || s.created_at || ''
   }; });
-  Object.values(localMap).forEach(s => { if (!merged[s.id]) merged[s.id] = s; });
+  Object.values(localMap).forEach(s => {
+    if (appState.ventParticipantIds && !appState.ventParticipantIds.has(String(s.id))) return; // ★VENT参加者のみ
+    if (!merged[s.id]) merged[s.id] = s;
+  });
   const list = Object.values(merged).sort((a, b) => a.id.localeCompare(b.id));
   const table = document.getElementById('staffIdTable');
   if (!table) return;
@@ -4833,21 +4877,10 @@ async function adminResetPw(id) {
   if (newPw.length < 6) { alert('パスワードは6文字以上にしてください'); return; }
   let ok = false;
   try {
-    const r = await sbStatRpc('admin_reset_password', { p_admin_pw: appState.currentUser?.adminPw || STAT_ADMIN_RPC_KEY, p_id: id, p_new: newPw });
+    const r = await sbStatRpc('admin_reset_password', { p_admin_pw: appState.currentUser?.adminPw, p_id: id, p_new: newPw });
     if (r && r.ok) ok = true;
   } catch(e) { console.warn('admin_reset_password rpc:', e); }
-  if (!ok) {
-    // フォールバック（旧方式の直接更新）
-    try {
-      await fetch(`${STAT_SUPABASE_URL}/rest/v1/staff_registry?id=eq.${encodeURIComponent(id)}`, {
-        method: 'PATCH', headers: { ...statHeaders, 'Prefer': 'return=minimal' },
-        body: JSON.stringify({ password: newPw })
-      });
-    } catch(e) { console.warn('Supabase PW更新失敗:', e); alert('変更に失敗しました'); return; }
-  }
-  const local = JSON.parse(localStorage.getItem(`staff_${id}`) || '{}');
-  local.password = newPw;
-  localStorage.setItem(`staff_${id}`, JSON.stringify(local));
+  if (!ok) { alert('変更に失敗しました'); return; }
   await refreshStaffList();
   alert(`「${id}」のパスワードを変更しました`);
 }
@@ -4943,14 +4976,10 @@ async function adminDeleteStaff(id) {
   if (!confirm(`「${id}」を削除しますか？\nこの操作は元に戻せません。`)) return;
   let ok = false;
   try {
-    const r = await sbStatRpc('admin_delete_staff', { p_admin_pw: appState.currentUser?.adminPw || STAT_ADMIN_RPC_KEY, p_id: id });
+    const r = await sbStatRpc('admin_delete_staff', { p_admin_pw: appState.currentUser?.adminPw, p_id: id });
     if (r && r.ok) ok = true;
   } catch(e) { console.warn('admin_delete_staff rpc:', e); }
-  if (!ok) {
-    try {
-      await fetch(`${STAT_SUPABASE_URL}/rest/v1/staff_registry?id=eq.${encodeURIComponent(id)}`, { method: 'DELETE', headers: statHeaders });
-    } catch(e) { console.warn('Supabase削除失敗:', e); }
-  }
+  if (!ok) { alert('削除に失敗しました'); return; }
   if (Array.isArray(appState.supabaseStaffList)) appState.supabaseStaffList = appState.supabaseStaffList.filter(s => s.id !== id);
   localStorage.removeItem(`staff_${id}`);
   const statEl = document.getElementById('statStaff');
@@ -5008,21 +5037,12 @@ async function saveStaffEdit() {
   let ok = false;
   try {
     const r = await sbStatRpc('admin_update_staff', {
-      p_admin_pw: appState.currentUser?.adminPw || STAT_ADMIN_RPC_KEY,
+      p_admin_pw: appState.currentUser?.adminPw,
       p_id: id, p_name: name, p_role: role, p_nurse_exp: nurseExp, p_icu_exp: icuExp, p_new_pw: newPw || '', p_department: dept
     });
     if (r && r.ok) ok = true;
   } catch(e) { console.warn('admin_update_staff rpc:', e); }
-  if (!ok) {
-    const updateData = { name, role, department: dept, nurse_exp: nurseExp, icu_exp: icuExp };
-    if (newPw) updateData.password = newPw;
-    try {
-      await fetch(`${STAT_SUPABASE_URL}/rest/v1/staff_registry?id=eq.${encodeURIComponent(id)}`, {
-        method: 'PATCH', headers: { ...statHeaders, 'Prefer': 'return=minimal' },
-        body: JSON.stringify(updateData)
-      });
-    } catch(e) { console.warn('Supabase更新失敗:', e); }
-  }
+  if (!ok) { errEl.textContent = '更新に失敗しました'; errEl.style.display = 'block'; return; }
   // appStateを即更新（パスワードは保持しない）
   if (Array.isArray(appState.supabaseStaffList)) {
     const idx = appState.supabaseStaffList.findIndex(s => s.id === id);
@@ -5032,7 +5052,6 @@ async function saveStaffEdit() {
   // localStorageも更新
   const local = JSON.parse(localStorage.getItem(`staff_${id}`) || '{}');
   Object.assign(local, { name, role, department: dept, nurseExp, icuExp });
-  if (newPw) local.password = newPw;
   localStorage.setItem(`staff_${id}`, JSON.stringify(local));
 
   closeStaffEditModal();
